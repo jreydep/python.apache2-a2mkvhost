@@ -1,12 +1,14 @@
 # Apache2 VirtualHost Generator (`a2mkvhost`)
 
-![Python](https://img.shields.io/badge/Python-2.7-blue.svg?style=flat-square)
-![Year](https://img.shields.io/badge/Year-2019-lightgrey.svg?style=flat-square)
+![Python](https://img.shields.io/badge/Python-3.8+-blue.svg?style=flat-square)
+![Year](https://img.shields.io/badge/Year-2020-lightgrey.svg?style=flat-square)
 ![License](https://img.shields.io/badge/License-GPLv3-green.svg?style=flat-square)
 
 > _"Because life is too short to fight with Apache closing tags."_
 
-Herramienta CLI para Linux que automatiza la creación de ficheros de configuración `VirtualHost` en `/etc/apache2/sites-available/` y su correspondiente directorio raíz en `/var/www/` a partir de plantillas estandarizadas para HTTP, HTTPS con redirección permanente, modo mixto HTTP+HTTPS, certificados SSL personalizados o Let's Encrypt y soporte avanzado de _Reverse Proxy_ (cabeceras `X-Forwarded-Proto` y WebSockets).
+Herramienta CLI para Linux escrita en **Python 3.8+** que automatiza la creación, activación (`a2ensite`) y recarga (`systemctl reload apache2`) de ficheros `VirtualHost` en Apache2 componiendo dos plantillas base (`default.conf` y `ssl.conf`), con soporte para redirección HTTP->HTTPS, certificados SSL / Let's Encrypt y _Reverse Proxy_ (WebSockets y `X-Forwarded-Proto`).
+
+_(Nota: La versión inicial v1.0 `a2mkvhost.py` escrita en Python 2.7 se conserva en la rama [`legacy`](<..(../../tree/legacy)>).)_
 
 ---
 
@@ -15,10 +17,8 @@ Herramienta CLI para Linux que automatiza la creación de ficheros de configurac
 ```text
 python.apache2-a2mkvhost/
 ├── templates/
-│   ├── both.conf             # Plantilla dual HTTP + HTTPS (:80 y :443)
-│   ├── default.conf          # Plantilla VirtualHost HTTP (:80)
-│   ├── proxy.conf            # Bloque Reverse Proxy con soporte WebSockets
-│   └── ssl.conf              # Plantilla VirtualHost HTTPS (:443) con redirección
+│   ├── default.conf          # Plantilla base VirtualHost HTTP (:80)
+│   └── ssl.conf              # Plantilla base VirtualHost HTTPS (:443)
 ├── a2mkvhost.py
 ├── LICENSE
 └── README.md
@@ -30,14 +30,13 @@ python.apache2-a2mkvhost/
 
 ### Requisitos
 
-- **Python 2.7**
-- **Apache 2.4** (`apache2`)
-- Módulos de Apache habilitados según el modo elegido:
+- **Python 3.8** o superior
+- **Apache 2.4** (`apache2`) con los módulos necesarios habilitados:
   ```bash
-  # Para modos SSL (-ssl / -both)
+  # Para modos SSL (--ssl / --both)
   a2enmod ssl
 
-  # Para modo Reverse Proxy (-proxy)
+  # Para modo Reverse Proxy (--proxy)
   a2enmod proxy proxy_http proxy_wstunnel headers rewrite
   ```
 - Privilegios de superusuario (**`root`** / `sudo`)
@@ -55,40 +54,41 @@ ln -sf /opt/a2mkvhost/a2mkvhost.py /usr/local/bin/a2mkvhost
 
 ```bash
 # Crear un VirtualHost HTTP estándar
-a2mkvhost -normal -sitio ejemplo.com -email admin@ejemplo.com
+sudo a2mkvhost --normal --sitio proyecto.local --email admin@proyecto.local
 
-# Crear un VirtualHost HTTPS (443) con certificados de Let's Encrypt
-a2mkvhost -ssl -sitio ejemplo.com -letsencrypt
+# Crear un VirtualHost HTTPS con Let's Encrypt, redirección 301 desde HTTP y activación
+sudo a2mkvhost --ssl --sitio ejemplo.com --letsencrypt --redirect --enable
 
-# Crear un VirtualHost con Reverse Proxy hacia un servicio interno
-a2mkvhost -ssl -sitio https://ejemplo.com -letsencrypt -proxy -backend http://127.0.0.1:3000
+# Crear un VirtualHost con Reverse Proxy hacia Node/Sails (puerto 1337 por defecto)
+sudo a2mkvhost --ssl --sitio https://ejemplo.com --letsencrypt --redirect --proxy --enable
 
-# Exponer un backend únicamente bajo una subruta (/api)
-a2mkvhost -ssl -sitio ejemplo.com -proxy -proxy-path /api -backend http://127.0.0.1:8080
+# Exponer un backend en un puerto y subruta personalizados (/api -> :3000)
+sudo a2mkvhost --normal --sitio ejemplo.com --proxy 3000 --proxy-path /api --enable
 ```
 
 ### Parámetros
 
-| Parámetro            | Descripción                                                                                                       |
-| :------------------- | :---------------------------------------------------------------------------------------------------------------- |
-| `-normal`            | Genera un `VirtualHost` estándar en el puerto `80` (`templates/default.conf`).                                    |
-| `-ssl`               | Genera un `VirtualHost` en el puerto `443` con redirección `301` desde el puerto `80` (`templates/ssl.conf`).     |
-| `-both`              | Genera bloques independientes para HTTP (`80`) y HTTPS (`443`) (`templates/both.conf`).                           |
-| `-sitio <site>`      | **(Obligatorio)** Nombre de dominio del `VirtualHost` a crear.                                                    |
-| `-email <mail>`      | Dirección de contacto `ServerAdmin` (por defecto `webmaster@localhost`).                                          |
-| `-cert <path>`       | Ruta al certificado SSL `SSLCertificateFile` (por defecto `ssl-cert-snakeoil.pem`).                               |
-| `-key <path>`        | Ruta a la clave privada `SSLCertificateKeyFile` (por defecto `ssl-cert-snakeoil.key`).                            |
-| `-letsencrypt`       | Configura automáticamente las rutas `/etc/letsencrypt/live/<sitio>/{fullchain,privkey}.pem`.                      |
-| `-proxy`             | Inyecta las directivas de _Reverse Proxy_, cabeceras `X-Forwarded` y soporte WebSockets (`templates/proxy.conf`). |
-| `-backend <url>`     | URL del servidor destino para `-proxy` (por defecto `http://127.0.0.1:8080`).                                     |
-| `-proxy-path <path>` | Ruta pública donde se montará el proxy (por defecto `/`).                                                         |
-| `-force`             | Sobrescribe el archivo `.conf` en `sites-available/` si ya existía previamente.                                   |
-| `-version`           | Muestra la versión del programa (`1.0`).                                                                          |
-| `-h`, `--help`       | Muestra la ayuda y las opciones disponibles.                                                                      |
+| Parámetro                            | Descripción                                                                                          |
+| :----------------------------------- | :--------------------------------------------------------------------------------------------------- |
+| `-normal`, `--normal`                | Crea un `VirtualHost` HTTP en el puerto `80` (`templates/default.conf`).                             |
+| `-ssl`, `--ssl`                      | Crea un `VirtualHost` HTTPS en el puerto `443` (`templates/ssl.conf`).                               |
+| `-both`, `--both`                    | Combina `default.conf` (`80`) y `ssl.conf` (`443`) en un único fichero.                              |
+| `-sitio`, `--sitio <DOMINIO>`        | **(Obligatorio)** Nombre del dominio a configurar.                                                   |
+| `-email`, `--email <MAIL>`           | Email de contacto `ServerAdmin` (por defecto `webmaster@localhost`).                                 |
+| `-cert`, `--cert <PATH>`             | Ruta al certificado SSL `SSLCertificateFile` (por defecto `ssl-cert-snakeoil.pem`).                  |
+| `-key`, `--key <PATH>`               | Ruta a la clave privada `SSLCertificateKeyFile` (por defecto `ssl-cert-snakeoil.key`).               |
+| `-letsencrypt`, `--letsencrypt`      | Configura automáticamente `/etc/letsencrypt/live/<dominio>/{fullchain,privkey}.pem`.                 |
+| `-redirect`, `--redirect`            | Añade un bloque `VirtualHost *:80` con `Redirect permanent / https://<dominio>/` (solo con `--ssl`). |
+| `-proxy`, `--proxy [PUERTO]`         | Activa _Reverse Proxy_ hacia `127.0.0.1:PUERTO` (puerto `1337` si se omite).                         |
+| `-proxy-path`, `--proxy-path <RUTA>` | Ruta pública donde se montará el proxy (por defecto `/`).                                            |
+| `-enable`, `--enable`                | Ejecuta `a2ensite` y `systemctl reload apache2` automáticamente tras crear el sitio.                 |
+| `-force`, `--force`                  | Sobrescribe el fichero `.conf` en `sites-available/` si ya existía previamente.                      |
+| `-version`, `--version`              | Muestra la versión del programa (`2.0.0`).                                                           |
+| `-h`, `--help`                       | Muestra la ayuda y las opciones disponibles.                                                         |
 
 ---
 
 ## Autoría y Licencia
 
-Desarrollado por **Jorge Antonio Rey de Piño** en 2019.  
+Desarrollado por **Jorge Antonio Rey de Piño** (2019–2020).  
 Distribuido bajo la licencia **[GNU General Public License v3.0 (GPL-3.0)](LICENSE)**.

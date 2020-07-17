@@ -1,34 +1,32 @@
-#!/usr/bin/env python
-# -*- coding: utf-8 -*-
-
+#!/usr/bin/env python3
 """
-a2mkvhost - Apache2 VirtualHost Generator
-- --  ---   ------------------------------------------------------------
-Creacion rapida y estandarizada de archivos VirtualHost en Apache2
-(/etc/apache2/sites-available/) a partir de plantillas modulares para
-HTTP, HTTPS con redireccion, modo mixto y configuracion de Reverse Proxy
-con soporte para WebSockets, cabeceras X-Forwarded y certificados SSL.
+a2mkvhost.py - Apache2 VirtualHost Generator for Linux
+ - --  ---   ------------------------------------------------------------
+Creación rápida y estandarizada de VirtualHosts en Apache2 (HTTP, HTTPS,
+modo dual o HTTPS con redirección 301), con soporte para certificados SSL /
+Let's Encrypt, Reverse Proxy (WebSockets y X-Forwarded-Proto) y activación.
 
 Author:  Jorge Antonio Rey de Piño <operador@gmail.com>
-Date:    20.08.2019 18:28 UTC
-Version: 1.0 - Python 2.7
+Date:    17.07.2020 17:21 UTC
+Version: 2.0.0 - Python 3.8
 License: GNU General Public License v3.0
 """
 
 import argparse
 import os
 import re
+import subprocess
 import sys
+from pathlib import Path
+from typing import List, Optional
 
-APACHE_SITES_AVAILABLE = "/etc/apache2/sites-available"
-WWW_ROOT = "/var/www"
+SITES_AVAILABLE = Path("/etc/apache2/sites-available")
+WWW_ROOT = Path("/var/www")
 DEFAULT_SSL_CERT = "/etc/ssl/certs/ssl-cert-snakeoil.pem"
 DEFAULT_SSL_KEY = "/etc/ssl/private/ssl-cert-snakeoil.key"
 
-LOCAL_TEMPLATES_DIR = os.path.join(
-    os.path.dirname(os.path.realpath(__file__)), "templates"
-)
-FALLBACK_TEMPLATES_DIR = "/root/.apache2"
+LOCAL_TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
+FALLBACK_TEMPLATES_DIR = Path("/root/.apache2")
 
 if sys.stdout.isatty():
     GREEN = "\033[1;32m"
@@ -41,255 +39,309 @@ else:
 
 
 # - --  ---   ------------------------------------------------------------
-class VirtualHost(object):
-    """
-    Genera la configuracion de un VirtualHost de Apache2 a partir de las
-    plantillas base (default, both, ssl) e inyecta opciones de proxy y SSL.
-    """
+class VirtualHost:
+    """Gestiona la creación, activación y recarga de un VirtualHost de Apache2."""
 
     def __init__(
         self,
-        mode,
-        host,
-        mail,
-        proxy=False,
-        backend="http://127.0.0.1:8080",
-        proxy_path="/",
-        ssl_cert=DEFAULT_SSL_CERT,
-        ssl_key=DEFAULT_SSL_KEY,
-        force=False,
-    ):
-        """Inicializa los parametros del dominio, certificados SSL y proxy."""
+        mode: str,
+        host: str,
+        mail: str = "webmaster@localhost",
+        proxy_port: Optional[int] = None,
+        proxy_path: str = "/",
+        ssl_cert: str = DEFAULT_SSL_CERT,
+        ssl_key: str = DEFAULT_SSL_KEY,
+        redirect: bool = False,
+        enable: bool = False,
+        force: bool = False,
+    ) -> None:
+        """Inicializa los parámetros del dominio, SSL, proxy, redirección y activación."""
         self.mode = mode.lower()
-        self.host = self._validate_host(host.lower().strip())
+        self.host = host.lower().strip()
         self.mail = mail.lower().strip()
-        self.proxy = proxy
-        self.backend = backend.strip().rstrip("/")
+        self.proxy_port = proxy_port
         self.proxy_path = proxy_path.strip() or "/"
         if not self.proxy_path.startswith("/"):
-            self.proxy_path = "/" + self.proxy_path
+            self.proxy_path = f"/{self.proxy_path}"
         self.ssl_cert = ssl_cert.strip()
         self.ssl_key = ssl_key.strip()
+        self.redirect = redirect
+        self.enable = enable
         self.force = force
 
-        # Priorizamos la carpeta templates/ junto al script frente a /root/.apache2
-        if os.path.isdir(LOCAL_TEMPLATES_DIR):
-            self.templates_dir = LOCAL_TEMPLATES_DIR
-        else:
-            self.templates_dir = FALLBACK_TEMPLATES_DIR
+        self.templates_dir = (
+            LOCAL_TEMPLATES_DIR
+            if LOCAL_TEMPLATES_DIR.is_dir()
+            else FALLBACK_TEMPLATES_DIR
+        )
 
-    @staticmethod
-    def _validate_host(host):
-        """Valida que el nombre de dominio sea seguro y sin path traversal."""
-        if not host or not re.match(r"^[a-z0-9]([a-z0-9\-\.]*[a-z0-9])?$", host):
+    def validate_host(self) -> None:
+        """Valida que el dominio tenga formato válido y sin path traversal."""
+        if not re.match(
+            r"^[a-z0-9]([a-z0-9\-]{0,61}[a-z0-9])?(\.[a-z0-9\-]+)+$", self.host
+        ):
             raise ValueError(
-                "Nombre de sitio '%s%s%s' %sinvalido%s." % (CYAN, host, RESET, RED, RESET)
-            )
-        return host
-
-    def _load_template(self, name):
-        """Carga el contenido de una plantilla .conf desde el directorio activo."""
-        tpl_path = os.path.join(self.templates_dir, "%s.conf" % name)
-        if not os.path.isfile(tpl_path):
-            raise IOError(2, "No se encontro la plantilla %s" % tpl_path)
-        with open(tpl_path, "r") as tpl_fp:
-            return tpl_fp.read()
-
-    def _inject_proxy(self, vhost_content):
-        """Inserta el bloque proxy.conf antes del cierre de cada VirtualHost."""
-        proxy_tpl = self._load_template("proxy")
-        backend_host = re.sub(r"^https?://", "", self.backend)
-        backend_url = self.backend + ("/" if self.proxy_path == "/" else "")
-
-        proxy_block = proxy_tpl % {
-            "host": self.host,
-            "mail": self.mail,
-            "backend": backend_url,
-            "backend_host": backend_host,
-            "proxy_path": self.proxy_path,
-        }
-        return vhost_content.replace(
-            "</VirtualHost>", "\n%s\n</VirtualHost>" % proxy_block.rstrip()
-        )
-
-    def create(self):
-        """Genera el fichero .conf en sites-available y el directorio DocumentRoot."""
-        target_conf = os.path.join(APACHE_SITES_AVAILABLE, "%s.conf" % self.host)
-        target_www = os.path.join(WWW_ROOT, self.host)
-
-        if os.path.exists(target_conf) and not self.force:
-            return (
-                "El VirtualHost %s%s%s %sYA%s existe en %s%s%s (usa -force para sobrescribir)."
-                % (CYAN, self.host, RESET, YELLOW, RESET, CYAN, target_conf, RESET)
+                f"Nombre de dominio {RED}inválido{RESET}: '{CYAN}{self.host}{RESET}'"
             )
 
-        raw_template = self._load_template(self.mode)
-        virtual = raw_template % {
-            "host": self.host,
-            "mail": self.mail,
-            "ssl_cert": self.ssl_cert,
-            "ssl_key": self.ssl_key,
-        }
-
-        if self.proxy:
-            virtual = self._inject_proxy(virtual)
-
-        if not os.path.isdir(APACHE_SITES_AVAILABLE):
-            os.makedirs(APACHE_SITES_AVAILABLE, 0755)
-
-        with open(target_conf, "w") as final_fp:
-            final_fp.write(virtual)
-
-        if not os.path.exists(target_www):
-            os.makedirs(target_www, 0755)
-
-        proxy_info = (
-            " + %sproxy%s (%s -> %s)" % (YELLOW, RESET, self.proxy_path, self.backend)
-            if self.proxy
-            else ""
-        )
+    def build_redirect_block(self) -> str:
+        """Construye el bloque VirtualHost *:80 de redirección permanente hacia HTTPS."""
         return (
-            "VirtualHost %s%s%s (%s%s%s%s) %sestablecido%s correctamente. "
-            "Activalo con: %sa2ensite %s && systemctl reload apache2%s"
-            % (
-                CYAN,
-                self.host,
-                RESET,
-                GREEN,
-                self.mode,
-                RESET,
-                proxy_info,
-                GREEN,
-                RESET,
-                CYAN,
-                self.host,
-                RESET,
-            )
+            f"<VirtualHost *:80>\n"
+            f"    ServerName {self.host}\n"
+            f"    ServerAdmin {self.mail}\n"
+            f"    Redirect permanent / https://{self.host}/\n"
+            f"</VirtualHost>"
         )
 
-    def __repr__(self):
-        """Devuelve el resultado de la creacion del VirtualHost."""
-        return self.create()
+    def build_proxy_block(self) -> str:
+        """Construye el bloque Reverse Proxy con cabeceras X-Forwarded y WebSockets."""
+        if not self.proxy_port:
+            return ""
+        if not (1 <= self.proxy_port <= 65535):
+            raise ValueError(
+                f"Puerto de proxy {RED}inválido{RESET}: {CYAN}{self.proxy_port}{RESET}"
+            )
+
+        suffix = "/" if self.proxy_path == "/" else ""
+        backend_url = f"http://127.0.0.1:{self.proxy_port}{suffix}"
+
+        return (
+            f"\n    # Reverse Proxy options\n"
+            f"    ProxyVia On\n"
+            f"    ProxyRequests Off\n"
+            f"    ProxyPreserveHost On\n"
+            f"    ProxyTimeout 300\n"
+            f"    RequestHeader set X-Forwarded-Proto expr=%{{REQUEST_SCHEME}}\n\n"
+            f"    RewriteEngine On\n"
+            f"    RewriteCond %{{HTTP:Upgrade}} websocket [NC]\n"
+            f"    RewriteCond %{{HTTP:Connection}} upgrade [NC]\n"
+            f'    RewriteRule ^/?(.*) "ws://127.0.0.1:{self.proxy_port}/$1" [P,L]\n\n'
+            f"    ProxyPass {self.proxy_path} {backend_url}\n"
+            f"    ProxyPassReverse {self.proxy_path} {backend_url}\n"
+        )
+
+    def _read_single_template(self, tpl_name: str) -> str:
+        """Lee una plantilla base desde templates/ limpiando la línea modeline de Vim."""
+        template_path = self.templates_dir / f"{tpl_name}.conf"
+        if not template_path.is_file():
+            raise FileNotFoundError(
+                f"{RED}NO{RESET} existe la plantilla '{CYAN}{template_path}{RESET}'."
+            )
+        lines = [
+            line
+            for line in template_path.read_text(encoding="utf-8").splitlines()
+            if not line.startswith("# vim:")
+        ]
+        return "\n".join(lines).strip()
+
+    def render_template(self) -> str:
+        """Compone la plantilla final (default, ssl o both) y sustituye variables."""
+        if self.redirect and self.mode != "ssl":
+            raise ValueError(
+                f"La opción {CYAN}--redirect{RESET} solo es compatible con el modo {CYAN}--ssl{RESET}."
+            )
+
+        if self.mode == "both":
+            raw = (
+                f"{self._read_single_template('default')}\n\n"
+                f"{self._read_single_template('ssl')}"
+            )
+        elif self.mode == "ssl" and self.redirect:
+            raw = (
+                f"{self.build_redirect_block()}\n\n{self._read_single_template('ssl')}"
+            )
+        else:
+            raw = self._read_single_template(self.mode)
+
+        raw = f"{raw}\n\n# vim: syntax=apache ts=4 sw=4 sts=4 sr noet\n"
+
+        content = raw.replace("{host}", self.host)
+        content = content.replace("{mail}", self.mail)
+        content = content.replace("{ssl_cert}", self.ssl_cert)
+        content = content.replace("{ssl_key}", self.ssl_key)
+        content = content.replace("{proxy}", self.build_proxy_block())
+        return content
+
+    def create(self) -> str:
+        """Genera el fichero .conf, el DocumentRoot y opcionalmente activa el sitio."""
+        self.validate_host()
+
+        if os.geteuid() != 0:
+            raise PermissionError(
+                f"{RED}a2mkvhost{RESET} debe ejecutarse como {CYAN}root{RESET} (usa sudo)."
+            )
+
+        target_conf = SITES_AVAILABLE / f"{self.host}.conf"
+        if target_conf.exists() and not self.force:
+            return (
+                f"a2mkvhost: el VirtualHost '{CYAN}{self.host}{RESET}' {YELLOW}YA{RESET} existe "
+                f"en {CYAN}{target_conf}{RESET} (usa --force para sobrescribir)."
+            )
+
+        content = self.render_template()
+        SITES_AVAILABLE.mkdir(parents=True, exist_ok=True)
+        target_conf.write_text(content, encoding="utf-8")
+
+        site_dir = WWW_ROOT / self.host
+        site_dir.mkdir(parents=True, exist_ok=True)
+
+        extras: List[str] = []
+        if self.redirect:
+            extras.append(f"{CYAN}redirect 301{RESET}")
+        if self.proxy_port:
+            extras.append(
+                f"{YELLOW}proxy{RESET} {self.proxy_path} -> :{self.proxy_port}"
+            )
+        extra_tag = f" + {' + '.join(extras)}" if extras else ""
+
+        if self.enable:
+            subprocess.run(["a2ensite", f"{self.host}.conf"], check=True)
+            subprocess.run(["systemctl", "reload", "apache2"], check=True)
+            return (
+                f"a2mkvhost: VirtualHost '{CYAN}{self.host}{RESET}' "
+                f"({GREEN}{self.mode}{RESET}{extra_tag}) {GREEN}creado, activado y recargado{RESET} en Apache2."
+            )
+
+        return (
+            f"a2mkvhost: VirtualHost '{CYAN}{self.host}{RESET}' "
+            f"({GREEN}{self.mode}{RESET}{extra_tag}) {GREEN}creado{RESET} en {CYAN}{target_conf}{RESET}."
+        )
 
 
 # - --  ---   ------------------------------------------------------------
-if __name__ == "__main__":
+def main() -> int:
+    """Punto de entrada CLI y análisis de argumentos."""
     parser = argparse.ArgumentParser(
         prog="a2mkvhost",
-        description="Configura dominios y VirtualHosts en Apache2 de forma rapida y estandarizada.",
+        description="Configura dominios y VirtualHosts en Apache2 de forma rápida y estandarizada.",
         epilog="Because copying and pasting 000-default.conf in the 21st century should be a crime.",
     )
 
-    # Modos mutuamente excluyentes
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument(
         "-normal",
+        "--normal",
         action="store_true",
-        help="crea un VirtualHost HTTP (puerto 80).",
+        help="Crea un VirtualHost HTTP (puerto 80).",
     )
     group.add_argument(
         "-both",
+        "--both",
         action="store_true",
-        help="crea un VirtualHost HTTP y HTTPS independientes (puertos 80 y 443).",
+        help="Crea un VirtualHost HTTP + HTTPS independientes (80 y 443).",
     )
     group.add_argument(
         "-ssl",
+        "--ssl",
         action="store_true",
-        help="crea un VirtualHost HTTPS (443) con redireccion permanente desde HTTP (80).",
+        help="Crea un VirtualHost HTTPS (puerto 443).",
     )
 
     parser.add_argument(
         "-sitio",
-        metavar="site",
+        "--sitio",
+        metavar="DOMINIO",
         required=True,
-        help="nombre del dominio o sitio web (ej. ejemplo.com).",
+        help="Nombre del dominio (ej. proyecto.local).",
     )
     parser.add_argument(
         "-email",
-        metavar="mail",
+        "--email",
+        metavar="MAIL",
         default="webmaster@localhost",
-        help="email de contacto ServerAdmin (defecto: webmaster@localhost).",
+        help="Email de contacto ServerAdmin (defecto: webmaster@localhost).",
     )
     parser.add_argument(
         "-cert",
-        metavar="path",
+        "--cert",
+        metavar="PATH",
         default=DEFAULT_SSL_CERT,
-        help="ruta al certificado SSL SSLCertificateFile (defecto: snakeoil).",
+        help="Ruta al certificado SSL SSLCertificateFile (defecto: snakeoil).",
     )
     parser.add_argument(
         "-key",
-        metavar="path",
+        "--key",
+        metavar="PATH",
         default=DEFAULT_SSL_KEY,
-        help="ruta a la clave privada SSLCertificateKeyFile (defecto: snakeoil).",
+        help="Ruta a la clave privada SSLCertificateKeyFile (defecto: snakeoil).",
     )
     parser.add_argument(
         "-letsencrypt",
+        "--letsencrypt",
         action="store_true",
-        help="usa automaticamente las rutas /etc/letsencrypt/live/<sitio>/{fullchain,privkey}.pem.",
+        help="Usa automáticamente /etc/letsencrypt/live/<dominio>/{fullchain,privkey}.pem.",
+    )
+    parser.add_argument(
+        "-redirect",
+        "--redirect",
+        action="store_true",
+        help="Añade redirección permanente HTTP (80) -> HTTPS (443) en modo --ssl.",
     )
     parser.add_argument(
         "-proxy",
-        action="store_true",
-        help="activa la configuracion de reverse proxy en el VirtualHost.",
-    )
-    parser.add_argument(
-        "-backend",
-        metavar="url",
-        default="http://127.0.0.1:8080",
-        help="URL del servidor backend para -proxy (defecto: http://127.0.0.1:8080).",
+        "--proxy",
+        metavar="PUERTO",
+        type=int,
+        nargs="?",
+        const=1337,
+        help="Activa Reverse Proxy local al puerto indicado (defecto: 1337).",
     )
     parser.add_argument(
         "-proxy-path",
-        metavar="path",
+        "--proxy-path",
+        metavar="RUTA",
         default="/",
-        help="ruta publica de montaje del proxy (defecto: /).",
+        help="Ruta pública de montaje del proxy (defecto: /).",
+    )
+    parser.add_argument(
+        "-enable",
+        "--enable",
+        action="store_true",
+        help="Activa el sitio con a2ensite y recarga Apache2 automáticamente.",
     )
     parser.add_argument(
         "-force",
+        "--force",
         action="store_true",
-        help="sobrescribe el archivo .conf si el VirtualHost ya existe.",
+        help="Sobrescribe el fichero .conf si ya existía previamente.",
     )
     parser.add_argument(
-        "-version",
-        action="version",
-        version="%(prog)s 1.0",
+        "-version", "--version", action="version", version="%(prog)s 2.0.0"
     )
 
     args = parser.parse_args()
 
-    if os.geteuid() != 0:
-        sys.exit(
-            "a2mkvhost [%sERROR%s]: este comando requiere privilegios de root."
-            % (RED, RESET)
-        )
+    mode = "default" if args.normal else ("both" if args.both else "ssl")
+    host_clean = args.sitio.lower().strip()
+
+    if args.letsencrypt:
+        ssl_cert = f"/etc/letsencrypt/live/{host_clean}/fullchain.pem"
+        ssl_key = f"/etc/letsencrypt/live/{host_clean}/privkey.pem"
+    else:
+        ssl_cert = args.cert
+        ssl_key = args.key
 
     try:
-        if args.normal:
-            mode = "default"
-        elif args.both:
-            mode = "both"
-        else:
-            mode = "ssl"
-
-        host_clean = args.sitio.lower().strip()
-        if args.letsencrypt:
-            ssl_cert = "/etc/letsencrypt/live/%s/fullchain.pem" % host_clean
-            ssl_key = "/etc/letsencrypt/live/%s/privkey.pem" % host_clean
-        else:
-            ssl_cert = args.cert
-            ssl_key = args.key
-
-        vhost = VirtualHost(
+        vh = VirtualHost(
             mode=mode,
             host=host_clean,
             mail=args.email,
-            proxy=args.proxy,
-            backend=args.backend,
+            proxy_port=args.proxy,
             proxy_path=args.proxy_path,
             ssl_cert=ssl_cert,
             ssl_key=ssl_key,
+            redirect=args.redirect,
+            enable=args.enable,
             force=args.force,
         )
-        print "a2mkvhost: %s" % vhost
-    except (IOError, ValueError) as exc:
-        sys.exit("a2mkvhost [%sERROR%s]: %s" % (RED, RESET, exc))
+        print(vh.create())
+        return 0
+    except Exception as exc:
+        print(f"a2mkvhost [{RED}ERROR{RESET}]: {exc}", file=sys.stderr)
+        return 1
+
+
+# - --  ---   ------------------------------------------------------------
+if __name__ == "__main__":
+    sys.exit(main())
